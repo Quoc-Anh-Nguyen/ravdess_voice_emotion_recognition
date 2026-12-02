@@ -67,6 +67,8 @@ def main() -> int:
                     help="funasr/modelscope model id (see module docstring).")
     ap.add_argument("--device", default="cuda:0",
                     help="'cuda:0' or 'cpu'.")
+    ap.add_argument("--output", default=OUT_CSV,
+                    help="Destination CSV for embeddings and labels.")
     ap.add_argument("--frame", action="store_true",
                     help="Also save frame-level (T, D) embeddings as .npy "
                          "(enables a later attentive-pooling head).")
@@ -78,9 +80,12 @@ def main() -> int:
     from funasr import AutoModel
 
     meta = pd.read_csv(META_CSV)
+    if args.limit < 0:
+        ap.error("--limit must be zero (all clips) or a positive integer")
     if args.limit:
         meta = meta.head(args.limit)
-    os.makedirs(os.path.dirname(OUT_CSV), exist_ok=True)
+    out_csv = os.path.abspath(args.output)
+    os.makedirs(os.path.dirname(out_csv), exist_ok=True)
     if args.frame:
         os.makedirs(FRAME_DIR, exist_ok=True)
 
@@ -111,18 +116,20 @@ def main() -> int:
                          "the model id, and that data/processed/ exists.")
 
     feat_df = pd.DataFrame(rows)
-    merged = (meta[LABEL_COLS].merge(feat_df, on="filename", how="inner")
+    merged = (meta[LABEL_COLS].merge(feat_df, on="filename", how="inner",
+                                     validate="one_to_one")
               .sort_values(["actor", "emotion_code"]).reset_index(drop=True))
-    merged.to_csv(OUT_CSV, index=False)
+    merged.to_csv(out_csv, index=False)
 
-    print(f"\nWrote {OUT_CSV}")
+    print(f"\nWrote {out_csv}")
     print(f"Rows: {len(merged)}  |  embedding dim: {len(rows[0]) - 1}")
     if errors:
         print(f"WARNING: {len(errors)} clip(s) failed feature extraction:")
         for fn, msg in errors[:10]:
             print(f"  {fn}: {msg}")
-    print("\nNext:  python scripts/train_ml.py "
-          "--features data/features_emotion2vec.csv --out_prefix emotion2vec_")
+    if errors or len(merged) != len(meta):
+        print("Extraction incomplete; fix failures and rerun before probing.")
+        return 1
     return 0
 
 
