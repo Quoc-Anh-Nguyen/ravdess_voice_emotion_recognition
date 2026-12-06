@@ -57,7 +57,7 @@ def mlp_model(input_dim: int, seed: int):
                          nn.Linear(64, len(CLASSES)))
 
 
-def fit_mlp(x_train, y_train, x_val, y_val, seed, epochs, patience):
+def fit_mlp(x_train, y_train, x_val, y_val, seed, epochs, patience, fold):
     model = mlp_model(x_train.shape[1], seed)
     optimizer = torch.optim.AdamW(model.parameters(), lr=1e-3, weight_decay=1e-3)
     criterion = nn.CrossEntropyLoss()
@@ -67,18 +67,27 @@ def fit_mlp(x_train, y_train, x_val, y_val, seed, epochs, patience):
                         batch_size=64, shuffle=True, generator=generator)
     xv, yv = torch.from_numpy(x_val), torch.from_numpy(y_val)
     best_state, best_f1, best_epoch, stale = None, -1.0, 1, 0
+    logs = []
     for epoch in range(1, epochs + 1):
         model.train()
+        losses = []
         for xb, yb in loader:
             optimizer.zero_grad()
             loss = criterion(model(xb), yb)
             loss.backward()
             optimizer.step()
+            losses.append(float(loss.detach()))
         model.eval()
         with torch.no_grad():
-            pred = model(xv).argmax(1).numpy()
+            val_logits = model(xv)
+            val_loss = float(criterion(val_logits, yv))
+            pred = val_logits.argmax(1).numpy()
         score = f1_score(yv.numpy(), pred, labels=list(range(len(CLASSES))),
                          average="macro", zero_division=0)
+        logs.append({"fold": fold, "epoch": epoch,
+                     "train_loss": float(np.mean(losses)),
+                     "val_loss": val_loss, "val_macro_f1": float(score),
+                     "val_accuracy": float(accuracy_score(yv.numpy(), pred))})
         if score > best_f1:
             best_f1, best_epoch, stale = score, epoch, 0
             best_state = {k: v.detach().clone() for k, v in model.state_dict().items()}
@@ -87,7 +96,7 @@ def fit_mlp(x_train, y_train, x_val, y_val, seed, epochs, patience):
             if stale >= patience:
                 break
     model.load_state_dict(best_state)
-    return model, best_epoch
+    return model, best_epoch, logs
 
 
 def main() -> int:
@@ -139,7 +148,7 @@ def main() -> int:
     os.makedirs(args.output_dir, exist_ok=True)
     os.makedirs(MODEL_DIR, exist_ok=True)
     splits = list(GroupKFold(n_splits=args.folds).split(X, y, groups))
-    records, oof = [], {}
+    records, oof, mlp_logs = [], {}, []
     for probe_name in ("linear", "svm", "mlp"):
         preds = np.full(len(y), -1, dtype=np.int64)
         for fold, (train_idx, test_idx) in enumerate(splits, 1):
@@ -168,9 +177,10 @@ def main() -> int:
                 x_fit = scaler.transform(X[fit_idx]).astype(np.float32)
                 x_val = scaler.transform(X[val_idx]).astype(np.float32)
                 x_test = scaler.transform(X[test_idx]).astype(np.float32)
-                model, best_epoch = fit_mlp(x_fit, y[fit_idx], x_val, y[val_idx],
-                                            args.seed + fold, args.mlp_epochs,
-                                            args.mlp_patience)
+                model, best_epoch, logs = fit_mlp(
+                    x_fit, y[fit_idx], x_val, y[val_idx], args.seed + fold,
+                    args.mlp_epochs, args.mlp_patience, fold)
+                mlp_logs.extend(logs)
                 model.eval()
                 with torch.no_grad():
                     pred = model(torch.from_numpy(x_test)).argmax(1).numpy()
@@ -186,6 +196,8 @@ def main() -> int:
 
     fold_df = pd.DataFrame(records)
     fold_df.to_csv(os.path.join(args.output_dir, "fold_results.csv"), index=False)
+    pd.DataFrame(mlp_logs).to_csv(
+        os.path.join(args.output_dir, "mlp_epoch_log.csv"), index=False)
     summaries = {}
     for name, pred_ids in oof.items():
         full_metrics = metrics(y_labels, np.array(CLASSES)[pred_ids])

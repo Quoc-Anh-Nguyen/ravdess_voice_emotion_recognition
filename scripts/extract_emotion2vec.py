@@ -69,6 +69,8 @@ def main() -> int:
                     help="'cuda:0' or 'cpu'.")
     ap.add_argument("--output", default=OUT_CSV,
                     help="Destination CSV for embeddings and labels.")
+    ap.add_argument("--checkpoint-every", type=int, default=50,
+                    help="Persist partial embeddings every N clips; 0 disables.")
     ap.add_argument("--frame", action="store_true",
                     help="Also save frame-level (T, D) embeddings as .npy "
                          "(enables a later attentive-pooling head).")
@@ -82,6 +84,8 @@ def main() -> int:
     meta = pd.read_csv(META_CSV)
     if args.limit < 0:
         ap.error("--limit must be zero (all clips) or a positive integer")
+    if args.checkpoint_every < 0:
+        ap.error("--checkpoint-every cannot be negative")
     if args.limit:
         meta = meta.head(args.limit)
     out_csv = os.path.abspath(args.output)
@@ -93,8 +97,26 @@ def main() -> int:
     model = AutoModel(model=args.model, device=args.device, disable_update=True)
 
     rows, errors = [], []
-    tasks = list(zip(meta["filename"], meta["processed_path"]))
-    for fn, proc_rel in tqdm(tasks, desc="emotion2vec", unit="clip"):
+    if os.path.exists(out_csv) and not args.limit:
+        previous = pd.read_csv(out_csv)
+        if "filename" in previous.columns:
+            rows = previous.to_dict("records")
+            print(f"resuming from {len(rows)} saved embeddings", flush=True)
+    completed = {row["filename"] for row in rows}
+    pending = [(fn, rel) for fn, rel in zip(meta.filename, meta.processed_path)
+               if fn not in completed]
+
+    def save_checkpoint() -> None:
+        if not rows:
+            return
+        feat_df = pd.DataFrame(rows)
+        merged = (meta[LABEL_COLS].merge(feat_df, on="filename", how="inner",
+                                         validate="one_to_one")
+                  .sort_values(["actor", "emotion_code"]).reset_index(drop=True))
+        merged.to_csv(out_csv, index=False)
+
+    for index, (fn, proc_rel) in enumerate(
+            tqdm(pending, desc="emotion2vec", unit="clip"), start=1):
         path = os.path.join(ROOT, proc_rel)
         try:
             res = model.generate(path, granularity="utterance",
@@ -110,16 +132,16 @@ def main() -> int:
             rows.append(row)
         except Exception as exc:  # noqa: BLE001 — keep going, report at the end
             errors.append((fn, str(exc)))
+        if args.checkpoint_every and index % args.checkpoint_every == 0:
+            save_checkpoint()
+            print(f"checkpoint: {len(rows)} / {len(meta)}", flush=True)
 
     if not rows:
         raise SystemExit("No embeddings extracted — check the funasr install, "
                          "the model id, and that data/processed/ exists.")
 
-    feat_df = pd.DataFrame(rows)
-    merged = (meta[LABEL_COLS].merge(feat_df, on="filename", how="inner",
-                                     validate="one_to_one")
-              .sort_values(["actor", "emotion_code"]).reset_index(drop=True))
-    merged.to_csv(out_csv, index=False)
+    save_checkpoint()
+    merged = pd.read_csv(out_csv)
 
     print(f"\nWrote {out_csv}")
     print(f"Rows: {len(merged)}  |  embedding dim: {len(rows[0]) - 1}")
